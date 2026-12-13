@@ -1258,7 +1258,7 @@ function CostsTab({ logs, fuelLogs }) {
 }
 
 // ── Fuel tab ──────────────────────────────────────────────────────────────────
-function FuelTab({ vehicleId, fuelLogs, onAdd }) {
+function FuelTab({ vehicleId, fuelLogs, onAdd, onQuickFill }) {
   const { fills, avgMpg, avgPpg, totalFuelCost, totalGallons, annualStats } = fuelStats(fuelLogs);
   const maxMpg = fills.length ? Math.max(...fills.map(f=>f.mpg)) : 1;
   const [form, setForm] = useState({ date: new Date().toISOString().split("T")[0], miles:"", gallons:"", pricePerGallon:"" });
@@ -1326,6 +1326,11 @@ function FuelTab({ vehicleId, fuelLogs, onAdd }) {
       )}
 
       <div className="sec">Log Fill-Up</div>
+      {onQuickFill && (
+        <button className="btn btn-p" style={{width:"100%",padding:"12px 0",fontSize:".95rem",marginBottom:12}} onClick={onQuickFill}>
+          ⛽ Log Fill-Up (📷 photos or typed)
+        </button>
+      )}
       <div className="cust-row" style={{marginBottom:20}}>
         <div className="field"><label>Date</label><input type="date" value={form.date} onChange={e=>setForm({...form,date:e.target.value})} /></div>
         <div className="field"><label>Odometer</label><input type="number" placeholder="57350" value={form.miles} onChange={e=>setForm({...form,miles:e.target.value})} /></div>
@@ -4849,7 +4854,10 @@ export default function App() {
                       {totals.total>0 && <div style={{textAlign:"center"}}><div style={{fontSize:".9rem",fontWeight:600,color:"#f97316"}}>${totals.total.toLocaleString("en-US",{minimumFractionDigits:0,maximumFractionDigits:0})}</div><div style={{fontSize:".62rem",color:"#6b7280",textTransform:"uppercase",letterSpacing:".06em"}}>Total Cost</div></div>}
                     </div>
                   </div>
-                    <button className="btn btn-g btn-sm" onClick={()=>setEditingAsset("vehicle")}>✏️ Edit</button>
+                    <div style={{display:"flex",flexDirection:"column",gap:6}}>
+                      <button className="btn btn-p btn-sm" onClick={()=>openFuel(selVeh)}>⛽ Fill-Up</button>
+                      <button className="btn btn-g btn-sm" onClick={()=>setEditingAsset("vehicle")}>✏️ Edit</button>
+                    </div>
                   <div style={{display:"flex",flexDirection:"column",gap:6,alignItems:"flex-end"}}>
                     {(selVeh.status||"active")==="active"
                       ? <RetireModal type="vehicle" asset={v} onRetire={(sd,sp)=>retireAsset(selVeh.id,sd,sp)} />
@@ -4946,7 +4954,7 @@ export default function App() {
 
                 {/* Fuel */}
                 {tab==="fuel" && (
-                  <FuelTab vehicleId={selVeh.id} fuelLogs={fuel} onAdd={entry=>addFuel(selVeh.id,entry)} />
+                  <FuelTab vehicleId={selVeh.id} fuelLogs={fuel} onAdd={entry=>addFuel(selVeh.id,entry)} onQuickFill={()=>openFuel(selVeh)} />
                 )}
 
                 {/* Costs */}
