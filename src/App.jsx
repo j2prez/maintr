@@ -3604,6 +3604,7 @@ export default function App() {
   const [dataLoaded,    setDataLoaded]    = useState(false);
   const [tapLogAssetId, setTapLogAssetId] = useState(null);
   const [tagNotice,     setTagNotice]     = useState(null);
+  const [vehPickerId,   setVehPickerId]   = useState(null); // NFC tap on a vehicle → "what did you do?"
 
   // Add vehicle form
   const [addForm,  setAddForm]  = useState({ name:"", make:"Jeep Gladiator", year:"", odometer:"", vin:"", purchasePrice:"", purchaseDate:"" });
@@ -3782,8 +3783,12 @@ export default function App() {
       setTapLogAssetId(hit.id);
     } else if (hit.type === "vehicle") {
       goVeh(hit.id);
-      setLogForm({ serviceLabel:"", miles:(hit.odometer||0).toString(), date:new Date().toISOString().split("T")[0], notes:"", cost:"", category:"", performedBy:"", location:"" });
-      setShowLog(hit.id);
+      if (schedules.some(s => s.asset_id===hit.id && s.interval_miles)) {
+        setVehPickerId(hit.id);
+      } else {
+        setLogForm({ serviceLabel:"", miles:(hit.odometer||0).toString(), date:new Date().toISOString().split("T")[0], notes:"", cost:"", category:"", performedBy:"", location:"" });
+        setShowLog(hit.id);
+      }
     } else if (hit.type === "bike") {
       goBike(hit.id);
     } else if (hit.type === "property") {
@@ -4904,6 +4909,47 @@ export default function App() {
 
         </div>{/* shell */}
       </div>{/* app */}
+
+      {/* NFC tap on a vehicle: pick the service */}
+      {vehPickerId && (()=>{
+        const raw = vehicles.find(x => x.id === vehPickerId);
+        if (!raw) return null;
+        const v    = asVehicle(raw);
+        const odo  = v.odometer || 0;
+        const logs = (logsByAsset[raw.id]||[]).map(asSvcLog);
+        const rows = v.schedule.filter(svc => svc.miles).map(svc => {
+          const last = logs.filter(l=>l.serviceLabel===svc.label).sort((a,b)=>b.miles-a.miles)[0]||null;
+          return { svc, pct: calcPct(last?.miles??null, svc.miles, odo), left: calcLeft(last?.miles??null, svc.miles, odo) };
+        }).sort((a,b) => a.left - b.left);
+        const openLog = (label) => {
+          setLogForm({ serviceLabel:label, miles:odo.toString(), date:new Date().toISOString().split("T")[0], notes:"", cost:"", category:label?autoCategory(label):"", performedBy:"", location:"" });
+          setVehPickerId(null);
+          setShowLog(raw.id);
+        };
+        return (
+          <div className="overlay" onClick={()=>setVehPickerId(null)}>
+            <div className="modal" onClick={e=>e.stopPropagation()}>
+              <div className="modal-title">What did you do?</div>
+              <div style={{fontSize:".84rem",color:"#9ca3af",marginBottom:14}}>{v.make} {v.name} · {odo.toLocaleString()} mi</div>
+              <div style={{display:"flex",flexDirection:"column",gap:8,maxHeight:"55vh",overflowY:"auto"}}>
+                {rows.map(({svc,pct,left}) => (
+                  <button key={svc.id} className="btn btn-g"
+                    style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"12px 14px",textAlign:"left"}}
+                    onClick={()=>openLog(svc.label)}>
+                    <span>{svc.label}</span>
+                    <span style={{color:statusColor(pct),fontSize:".78rem",fontWeight:600}}>{left<=0 ? "Due" : `${left.toLocaleString()} mi`}</span>
+                  </button>
+                ))}
+                <button className="btn btn-g" style={{padding:"12px 14px",textAlign:"left",color:"#9ca3af"}}
+                  onClick={()=>openLog("")}>Something else…</button>
+              </div>
+              <div className="modal-btns">
+                <button className="btn btn-g" onClick={()=>setVehPickerId(null)}>Cancel</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Log Service Modal */}
       {showLog && (
