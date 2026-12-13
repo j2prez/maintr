@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, createContext, useContext } from "react";
 
 // ── Expense categories ────────────────────────────────────────────────────────
 // Each log entry gets a category: "consumable" | "preventative" | "repair" | "fuel"
@@ -621,6 +621,76 @@ function normalizeTag(v) {
 function tagLink(code) {
   const base = (typeof window!=="undefined" && window.location?.origin) || "https://maintr.vercel.app";
   return `${base}/?tag=${code}`;
+}
+
+// ── Photo reading (fuel pump photos, receipts) ──────────────────────────────
+// Shrinks a photo to a JPEG small enough to send (also converts iPhone HEIC)
+function fileToJpeg(file, max = 1600) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      const scale = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+      const c = document.createElement("canvas");
+      c.width  = Math.round(img.naturalWidth  * scale);
+      c.height = Math.round(img.naturalHeight * scale);
+      c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+      URL.revokeObjectURL(url);
+      resolve({ media_type: "image/jpeg", data: c.toDataURL("image/jpeg", 0.85).split(",")[1] });
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Couldn't open that photo.")); };
+    img.src = url;
+  });
+}
+async function readPhotos(kind, files, jwt) {
+  const images = await Promise.all([...files].slice(0, 4).map(f => fileToJpeg(f)));
+  const r = await fetch("/api/read-photos", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${jwt}` },
+    body: JSON.stringify({ kind, images }),
+  });
+  let j = {};
+  try { j = await r.json(); } catch {}
+  if (!r.ok || !j.ok) throw new Error(j.error || `Photo reading failed (${r.status}).`);
+  return { values: j.values || {}, images };
+}
+function localDateStr(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+}
+// Date the photos were taken (falls back to the file date the phone gives us)
+function photoDate(files) {
+  const ts = [...files].map(f => f.lastModified).filter(Boolean);
+  return ts.length ? localDateStr(Math.min(...ts)) : null;
+}
+// Saves photos to the private "receipts" bucket and links them to a log entry
+async function saveReceipts(images, { logType, logId, assetId, uid, jwt }) {
+  const saved = [];
+  for (let i = 0; i < images.length; i++) {
+    const path  = `${uid}/${logType}/${logId}-${i+1}.jpg`;
+    const bytes = Uint8Array.from(atob(images[i].data), c => c.charCodeAt(0));
+    const up = await fetch(`${SUPABASE_URL}/storage/v1/object/receipts/${path}`, {
+      method: "POST",
+      headers: { "Authorization": `Bearer ${jwt}`, "apikey": SUPABASE_ANON, "Content-Type": "image/jpeg", "x-upsert": "true" },
+      body: bytes,
+    });
+    if (!up.ok) { console.error("Receipt upload failed", up.status, await up.text()); continue; }
+    const r = await sbFetch("POST", "receipts", {
+      user_id: uid, log_type: logType, log_id: logId, asset_id: assetId,
+      storage_path: path, filename: `${logType}-${i+1}.jpg`, mime_type: "image/jpeg",
+    }, jwt);
+    if (r.ok && r.data?.[0]) saved.push(r.data[0]);
+  }
+  return saved;
+}
+async function openReceipt(path, jwt) {
+  const w = window.open("", "_blank");
+  const res = await fetch(`${SUPABASE_URL}/storage/v1/object/authenticated/receipts/${path}`, {
+    headers: { "Authorization": `Bearer ${jwt}`, "apikey": SUPABASE_ANON },
+  });
+  if (!res.ok) { if (w) w.close(); alert("Couldn't open that receipt."); return; }
+  const url = URL.createObjectURL(await res.blob());
+  if (w) w.location.href = url; else window.location.href = url;
 }
 
 async function sbQ(path, token) {
@@ -1436,6 +1506,7 @@ function EditableAssetLogItem({ entry, assetName, onSave, onDelete }) {
         </div>
         <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}>
           <div className="log-cost">{entry.cost?`$${parseFloat(entry.cost).toFixed(2)}`:"—"}</div>
+          <ReceiptLinks logId={entry.id} />
           <button className="btn btn-g btn-sm" style={{fontSize:".66rem",padding:"2px 7px"}} onClick={()=>setEditing(true)}>✏️</button>
         </div>
       </div>
@@ -1491,6 +1562,7 @@ function EditableHomeLogItem({ entry, label, icon, onSave, onDelete }) {
         </div>
         <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}>
           <div className="log-cost">{entry.cost?`$${parseFloat(entry.cost).toFixed(2)}`:"—"}</div>
+          <ReceiptLinks logId={entry.id} />
           <button className="btn btn-g btn-sm" style={{fontSize:".66rem",padding:"2px 7px"}} onClick={()=>setEditing(true)}>✏️</button>
         </div>
       </div>
@@ -1535,6 +1607,7 @@ function EditableBikeLogItem({ entry, label, onSave, onDelete }) {
         </div>
         <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}>
           <div className="log-cost">{entry.cost?`$${parseFloat(entry.cost).toFixed(2)}`:"—"}</div>
+          <ReceiptLinks logId={entry.id} />
           <button className="btn btn-g btn-sm" style={{fontSize:".66rem",padding:"2px 7px"}} onClick={()=>setEditing(true)}>✏️</button>
         </div>
       </div>
@@ -2590,6 +2663,7 @@ function EditableLogItem({ entry, color, onSave, onDelete }) {
         </div>
         <div style={{display:"flex",alignItems:"center",gap:8,flexShrink:0}}>
           <div className="log-cost">{fmt$(entry.cost)}</div>
+          <ReceiptLinks logId={entry.id} />
           <button className="btn btn-g btn-sm" style={{fontSize:".66rem",padding:"2px 7px"}} onClick={()=>setEditing(true)}>✏️</button>
         </div>
       </div>
@@ -3066,11 +3140,61 @@ function AddHomeAssetForm({ onAdd }) {
 }
 
 // ── Home Asset Detail ─────────────────────────────────────────────────────────
-function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, quickLog, onQuickLogDone, onLog, onAddSchedule, onUpdateSchedule, onDeleteSchedule, onEditLog, onDeleteLog, onUpdateAsset, onRefreshPhotos, onRetire, onRestore, onBack }) {
+// ── Receipt photos: shared lookup + "🧾" buttons on history entries ─────────
+const ReceiptsCtx = createContext({ byLog: {}, jwt: null });
+function ReceiptLinks({ logId }) {
+  const { byLog, jwt } = useContext(ReceiptsCtx);
+  const list = byLog[logId] || [];
+  if (!list.length) return null;
+  return (
+    <>
+      {list.map((r, i) => (
+        <button key={r.id} className="btn btn-g btn-sm" style={{fontSize:".66rem",padding:"2px 7px"}} title="View receipt"
+          onClick={()=>openReceipt(r.storage_path, jwt)}>🧾{list.length>1 ? i+1 : ""}</button>
+      ))}
+    </>
+  );
+}
+
+// ── "Fill from photos" button used in the log forms ─────────────────────────
+function PhotoFillButton({ kind, jwt, label, onResult }) {
+  const ref = useRef(null);
+  const [busy, setBusy] = useState(false);
+  const [msg,  setMsg]  = useState("");
+  async function pick(e) {
+    const files = [...(e.target.files || [])];
+    e.target.value = "";
+    if (!files.length) return;
+    setBusy(true); setMsg("");
+    try {
+      const out = await readPhotos(kind, files, jwt);
+      onResult({ ...out, photoDate: photoDate(files) });
+      setMsg(out.values.confidence === "low"
+        ? "Some numbers were hard to read. Please double-check them."
+        : "Filled in from your photos. Check the numbers, then save.");
+    } catch (err) {
+      setMsg(err.message);
+    }
+    setBusy(false);
+  }
+  return (
+    <div style={{marginBottom:12}}>
+      <input ref={ref} type="file" accept="image/*" multiple style={{display:"none"}} onChange={pick} />
+      <button type="button" className="btn btn-g" style={{width:"100%",padding:"10px 0"}} disabled={busy} onClick={()=>ref.current?.click()}>
+        {busy ? "Reading photos…" : label}
+      </button>
+      {msg && <div style={{fontSize:".75rem",color:"#9ca3af",marginTop:6}}>{msg}</div>}
+    </div>
+  );
+}
+
+function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, quickLog, onQuickLogDone, onReceiptsSaved, onLog, onAddSchedule, onUpdateSchedule, onDeleteSchedule, onEditLog, onDeleteLog, onUpdateAsset, onRefreshPhotos, onRetire, onRestore, onBack }) {
   const [tab,      setTab]      = useState("schedule");
   const [showLog,  setShowLog]  = useState(null);
   const [logForm,  setLogForm]  = useState({ date: new Date().toISOString().split("T")[0], cost:"", performedBy:"", location:"", notes:"" });
   const [picker,   setPicker]   = useState(false); // NFC tap: "what did you do?"
+  const [logPhotos,setLogPhotos]= useState([]);    // receipt photos for the entry being logged
+  const [logBusy,  setLogBusy]  = useState(false);
   const [showSched,setShowSched]= useState(false);
   const [schedForm,setSchedForm]= useState({ label:"", intervalDays:"90", anchorMonth:"", anchorDay:"" });
   const [editing,  setEditing]  = useState(false);
@@ -3115,11 +3239,21 @@ function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, quickLog
     onQuickLogDone && onQuickLogDone();
   }, [quickLog]);
 
-  function submitLog() {
-    if (!logForm.date) return;
-    onLog(asset.id, { ...logForm, serviceLabel: showLog, scheduleId: schedules.find(s=>s.label===showLog)?.id });
+  function closeLog() {
     setLogForm({ date: new Date().toISOString().split("T")[0], cost:"", performedBy:"", location:"", notes:"" });
+    setLogPhotos([]);
     setShowLog(null);
+  }
+  async function submitLog() {
+    if (!logForm.date) return;
+    setLogBusy(true);
+    const row = await onLog(asset.id, { ...logForm, serviceLabel: showLog, scheduleId: schedules.find(s=>s.label===showLog)?.id });
+    if (row?.id && logPhotos.length) {
+      const saved = await saveReceipts(logPhotos, { logType:"service", logId:row.id, assetId:asset.id, uid, jwt });
+      onReceiptsSaved && onReceiptsSaved(saved);
+    }
+    setLogBusy(false);
+    closeLog();
   }
 
   function submitSched() {
@@ -3324,10 +3458,20 @@ function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, quickLog
 
       {/* LOG MODAL */}
       {showLog && (
-        <div className="overlay" onClick={()=>setShowLog(null)}>
+        <div className="overlay" onClick={closeLog}>
           <div className="modal" onClick={e=>e.stopPropagation()}>
             <div className="modal-title">Log Service</div>
             <div style={{fontSize:".84rem",color:"#9ca3af",marginBottom:14}}>{showLog} — {asset.name}</div>
+            <PhotoFillButton kind="receipt" jwt={jwt} label="📷 Scan receipt"
+              onResult={({ values:v, images, photoDate:pd }) => {
+                setLogForm(f => ({ ...f,
+                  date:     v.date || pd || f.date,
+                  cost:     v.total!=null ? String(v.total) : f.cost,
+                  location: v.vendor || f.location,
+                  notes:    v.notes || f.notes,
+                }));
+                setLogPhotos(images);
+              }} />
             <div className="field-row">
               <div className="field"><label>Date</label><input type="date" value={logForm.date} onChange={e=>setLogForm({...logForm,date:e.target.value})} /></div>
               <div className="field"><label>Cost ($)</label><input type="number" step="0.01" placeholder="0.00" value={logForm.cost} onChange={e=>setLogForm({...logForm,cost:e.target.value})} /></div>
@@ -3338,8 +3482,8 @@ function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, quickLog
             </div>
             <div className="field"><label>Notes</label><input placeholder="Details, brand, observations…" value={logForm.notes} onChange={e=>setLogForm({...logForm,notes:e.target.value})} /></div>
             <div className="modal-btns">
-              <button className="btn btn-g" onClick={()=>setShowLog(null)}>Cancel</button>
-              <button className="btn btn-p" onClick={submitLog}>Save</button>
+              <button className="btn btn-g" onClick={closeLog}>Cancel</button>
+              <button className="btn btn-p" disabled={logBusy} onClick={submitLog}>{logBusy?"Saving…":(logPhotos.length?"Save + Receipt":"Save")}</button>
             </div>
           </div>
         </div>
@@ -3607,6 +3751,10 @@ export default function App() {
   const [vehPickerId,   setVehPickerId]   = useState(null); // NFC tap on a vehicle → "what did you do?"
   const [fuelModalId,   setFuelModalId]   = useState(null); // quick fill-up entry (phone friendly)
   const [fuelBusy,      setFuelBusy]      = useState(false);
+  const [fuelPhotos,    setFuelPhotos]    = useState([]);  // pump photos kept as the fill-up's receipt
+  const [svcPhotos,     setSvcPhotos]     = useState([]);  // receipt photos for the vehicle Log Service form
+  const [svcBusy,       setSvcBusy]       = useState(false);
+  const [receipts,      setReceipts]      = useState([]);
 
   // Add vehicle form
   const [addForm,  setAddForm]  = useState({ name:"", make:"Jeep Gladiator", year:"", odometer:"", vin:"", purchasePrice:"", purchaseDate:"" });
@@ -3709,7 +3857,7 @@ export default function App() {
     try {
       const [
         assetsRes, svcRes, fuelRes, bikeLogRes, bikeCompRes,
-        homeItemRes, homeLogRes, photosRes, catsRes, ridesRes, schedRes,
+        homeItemRes, homeLogRes, photosRes, catsRes, ridesRes, schedRes, receiptsRes,
       ] = await Promise.all([
         sbQ("assets?order=created_at", jwt),
         sbQ("service_logs?order=date.desc", jwt),
@@ -3722,6 +3870,7 @@ export default function App() {
         sbQ("categories?order=label", jwt),
         sbQ("ride_assignments", jwt),
         sbQ("schedules?order=label", jwt),
+        sbQ("receipts?order=created_at", jwt),
       ]);
 
       console.log("loadAll results:", {assets: assetsRes?.length, svcLogs: svcRes?.length, fuel: fuelRes?.length, schedules: schedRes?.length});
@@ -3740,6 +3889,7 @@ export default function App() {
       setHomeItems(Array.isArray(homeItemRes) ? homeItemRes : []);
       setHomeLogs(Array.isArray(homeLogRes) ? homeLogRes : []);
       setSchedules(Array.isArray(schedRes) ? schedRes : []);
+      setReceipts(Array.isArray(receiptsRes) ? receiptsRes : []);
       setRideAssignments(Array.isArray(ridesRes) ? ridesRes : []);
       setCats(Array.isArray(catsRes) ? catsRes.map(c => ({ id: c.slug, label: c.label, color: c.color, bg: c.bg })) : []);
 
@@ -3768,6 +3918,10 @@ export default function App() {
     });
     loadStrava();
   }, [jwt]);
+
+  // Forget unsaved photos when a form closes
+  useEffect(() => { if (!showLog) setSvcPhotos([]); }, [showLog]);
+  useEffect(() => { if (!fuelModalId) setFuelPhotos([]); }, [fuelModalId]);
 
   // Handle an NFC tag tap once data is loaded (waits through sign-in if needed)
   useEffect(() => {
@@ -4037,10 +4191,17 @@ export default function App() {
       notes: logForm.notes || null,
     }, jwt);
     if (r.ok) {
+      const row = r.data[0];
+      if (svcPhotos.length) {
+        setSvcBusy(true);
+        const saved = await saveReceipts(svcPhotos, { logType:"service", logId:row.id, assetId, uid, jwt });
+        setReceipts(prev => [...prev, ...saved]);
+        setSvcBusy(false);
+      }
       await updateAsset(assetId, { odometer: Math.max(assets.find(a=>a.id===assetId)?.odometer||0, parseInt(logForm.miles)) });
       setLogForm({ serviceLabel:"", miles:"", date:"", notes:"", cost:"", category:"", performedBy:"", location:"" });
       setShowLog(null);
-      setSvcLogs(prev => [...prev, r.data[0]]);
+      setSvcLogs(prev => [...prev, row]);
     }
   }
 
@@ -4064,7 +4225,8 @@ export default function App() {
       cost: entry.cost ? parseFloat(entry.cost) : null,
       notes: entry.notes || null,
     }, jwt);
-    if (r.ok) setFuelLogs(prev => [...prev, r.data[0]]);
+    if (r.ok) { setFuelLogs(prev => [...prev, r.data[0]]); return r.data[0]; }
+    return null;
   }
 
   // Custom schedule items
@@ -4194,6 +4356,7 @@ export default function App() {
       await sbFetch("PATCH", `schedules?id=eq.${entry.scheduleId}`, { last_done: entry.date }, jwt);
       setSchedules(prev => prev.map(s => s.id===entry.scheduleId ? {...s, last_done: entry.date} : s));
     }
+    return r.ok ? r.data[0] : null;
   }
 
   async function updateHomeItem(itemId, updates) {
@@ -4338,7 +4501,8 @@ export default function App() {
   // ── Quick fuel fill-up ──────────────────────────────────────────────────────
   function openFuel(rawVeh) {
     setVehPickerId(null);
-    setFuelForm({ date:new Date().toISOString().split("T")[0], miles:"", gallons:"", pricePerGallon:"", cost:"" });
+    setFuelForm({ date:new Date().toISOString().split("T")[0], miles:"", gallons:"", pricePerGallon:"", cost:"", notes:"" });
+    setFuelPhotos([]);
     setFuelModalId(rawVeh.id);
   }
   // Fill in whichever of gallons / $ per gal / total is missing
@@ -4356,7 +4520,11 @@ export default function App() {
     const { g, p, t } = fuelNumbers(fuelForm);
     if (isNaN(miles) || !g) { alert("Enter the odometer and either gallons, or the total and price per gallon."); return; }
     setFuelBusy(true);
-    await addFuel(veh.id, { date:fuelForm.date, miles, gallons:g, pricePerGallon:p, cost:t });
+    const row = await addFuel(veh.id, { date:fuelForm.date, miles, gallons:g, pricePerGallon:p, cost:t, notes:fuelForm.notes||null });
+    if (row?.id && fuelPhotos.length) {
+      const saved = await saveReceipts(fuelPhotos, { logType:"fuel", logId:row.id, assetId:veh.id, uid, jwt });
+      setReceipts(prev => [...prev, ...saved]);
+    }
     if (miles > (Number(veh.odometer)||0)) await updateAsset(veh.id, { odometer: miles });
     setFuelBusy(false);
     setFuelModalId(null);
@@ -4432,8 +4600,11 @@ export default function App() {
     return { id: c.id, name: c.name, cat: c.category, maintItem: c.maint_item, date: c.date, cost: c.cost, notes: c.notes };
   }
 
+  const receiptsByLog = {};
+  receipts.forEach(r => { (receiptsByLog[r.log_id] = receiptsByLog[r.log_id] || []).push(r); });
+
   return (
-    <>
+    <ReceiptsCtx.Provider value={{ byLog: receiptsByLog, jwt }}>
       <style>{CSS}</style>
       <div className="app">
 
@@ -4881,6 +5052,7 @@ export default function App() {
                 uid={uid}
                 quickLog={tapLogAssetId===selHomeAssetId}
                 onQuickLogDone={() => setTapLogAssetId(null)}
+                onReceiptsSaved={saved => setReceipts(prev => [...prev, ...saved])}
                 onLog={(assetId, entry) => logHomeAssetService(assetId, entry)}
                 onAddSchedule={addHomeAssetSchedule}
                 onUpdateSchedule={(id, updates) => updateSchedule(id, updates)}
@@ -4990,6 +5162,18 @@ export default function App() {
             <div className="modal" onClick={e=>e.stopPropagation()}>
               <div className="modal-title">⛽ Fuel Fill-Up</div>
               <div style={{fontSize:".84rem",color:"#9ca3af",marginBottom:14}}>{raw.make} {raw.name}{lastOdo?` · last ${lastOdo.toLocaleString()} mi`:""}</div>
+              <PhotoFillButton kind="fuel" jwt={jwt} label="📷 Fill from photos"
+                onResult={({ values:v, images, photoDate:pd }) => {
+                  setFuelForm(f => ({ ...f,
+                    miles:          v.odometer!=null         ? String(v.odometer)         : f.miles,
+                    gallons:        v.gallons!=null          ? String(v.gallons)          : f.gallons,
+                    pricePerGallon: v.price_per_gallon!=null ? String(v.price_per_gallon) : f.pricePerGallon,
+                    cost:           v.total!=null            ? String(v.total)            : f.cost,
+                    date:           v.date || pd || f.date,
+                    notes:          [v.station, v.fuel_grade].filter(Boolean).join(" · ") || f.notes,
+                  }));
+                  setFuelPhotos(images);
+                }} />
               <div className="field"><label>Odometer</label>
                 <input type="number" inputMode="numeric" style={big} placeholder={lastOdo?`more than ${lastOdo.toLocaleString()}`:"e.g. 57350"} value={fuelForm.miles} onChange={e=>setFuelForm({...fuelForm,miles:e.target.value})} autoFocus /></div>
               <div className="field-row">
@@ -5011,7 +5195,7 @@ export default function App() {
               )}
               <div className="modal-btns">
                 <button className="btn btn-g" onClick={()=>setFuelModalId(null)}>Cancel</button>
-                <button className="btn btn-p" disabled={fuelBusy} onClick={saveFuel}>{fuelBusy?"Saving…":"Save Fill-Up"}</button>
+                <button className="btn btn-p" disabled={fuelBusy} onClick={saveFuel}>{fuelBusy?"Saving…":(fuelPhotos.length?"Save Fill-Up + Photos":"Save Fill-Up")}</button>
               </div>
             </div>
           </div>
@@ -5023,6 +5207,23 @@ export default function App() {
         <div className="overlay" onClick={()=>setShowLog(null)}>
           <div className="modal" onClick={e=>e.stopPropagation()}>
             <div className="modal-title">Log Service</div>
+            <PhotoFillButton kind="receipt" jwt={jwt} label="📷 Scan receipt"
+              onResult={({ values:v, images, photoDate:pd }) => {
+                setLogForm(f => {
+                  const label = f.serviceLabel || v.service || "";
+                  const cat   = f.serviceLabel ? f.category : (CAT_LABELS[v.category] ? v.category : (label ? autoCategory(label) : f.category));
+                  return { ...f,
+                    serviceLabel: label,
+                    category:     cat,
+                    date:         v.date || pd || f.date,
+                    cost:         v.total!=null ? String(v.total) : f.cost,
+                    miles:        v.odometer ? String(v.odometer) : f.miles,
+                    location:     v.vendor || f.location,
+                    notes:        v.notes || f.notes,
+                  };
+                });
+                setSvcPhotos(images);
+              }} />
             <div className="field-row">
               <div className="field" style={{flex:2}}>
                 <label>Service</label>
@@ -5050,12 +5251,12 @@ export default function App() {
             </div>
             <div className="modal-btns">
               <button className="btn btn-g" onClick={()=>setShowLog(null)}>Cancel</button>
-              <button className="btn btn-p" onClick={()=>logService(showLog)}>Save</button>
+              <button className="btn btn-p" disabled={svcBusy} onClick={()=>logService(showLog)}>{svcBusy?"Saving…":(svcPhotos.length?"Save + Receipt":"Save")}</button>
             </div>
           </div>
         </div>
       )}
 
-    </>
+    </ReceiptsCtx.Provider>
   );
 }
