@@ -3604,6 +3604,9 @@ export default function App() {
   const [dataLoaded,    setDataLoaded]    = useState(false);
   const [tapLogAssetId, setTapLogAssetId] = useState(null);
   const [tagNotice,     setTagNotice]     = useState(null);
+  const [vehPickerId,   setVehPickerId]   = useState(null); // NFC tap on a vehicle → "what did you do?"
+  const [fuelModalId,   setFuelModalId]   = useState(null); // quick fill-up entry (phone friendly)
+  const [fuelBusy,      setFuelBusy]      = useState(false);
 
   // Add vehicle form
   const [addForm,  setAddForm]  = useState({ name:"", make:"Jeep Gladiator", year:"", odometer:"", vin:"", purchasePrice:"", purchaseDate:"" });
@@ -3782,8 +3785,7 @@ export default function App() {
       setTapLogAssetId(hit.id);
     } else if (hit.type === "vehicle") {
       goVeh(hit.id);
-      setLogForm({ serviceLabel:"", miles:(hit.odometer||0).toString(), date:new Date().toISOString().split("T")[0], notes:"", cost:"", category:"", performedBy:"", location:"" });
-      setShowLog(hit.id);
+      setVehPickerId(hit.id);
     } else if (hit.type === "bike") {
       goBike(hit.id);
     } else if (hit.type === "property") {
@@ -4331,6 +4333,34 @@ export default function App() {
       console.error("loadStrava error:", e);
     }
     setStravaLoading(false);
+  }
+
+  // ── Quick fuel fill-up ──────────────────────────────────────────────────────
+  function openFuel(rawVeh) {
+    setVehPickerId(null);
+    setFuelForm({ date:new Date().toISOString().split("T")[0], miles:"", gallons:"", pricePerGallon:"", cost:"" });
+    setFuelModalId(rawVeh.id);
+  }
+  // Fill in whichever of gallons / $ per gal / total is missing
+  function fuelNumbers(f) {
+    let g = parseFloat(f.gallons), p = parseFloat(f.pricePerGallon), t = parseFloat(f.cost);
+    if (isNaN(t) && !isNaN(g) && !isNaN(p)) t = g*p;
+    if (isNaN(p) && !isNaN(g) && !isNaN(t) && g>0) p = t/g;
+    if (isNaN(g) && !isNaN(p) && !isNaN(t) && p>0) g = t/p;
+    return { g: isNaN(g)?null:g, p: isNaN(p)?null:p, t: isNaN(t)?null:Math.round(t*100)/100 };
+  }
+  async function saveFuel() {
+    const veh = vehicles.find(x => x.id === fuelModalId);
+    if (!veh) return;
+    const miles = parseInt(fuelForm.miles);
+    const { g, p, t } = fuelNumbers(fuelForm);
+    if (isNaN(miles) || !g) { alert("Enter the odometer and either gallons, or the total and price per gallon."); return; }
+    setFuelBusy(true);
+    await addFuel(veh.id, { date:fuelForm.date, miles, gallons:g, pricePerGallon:p, cost:t });
+    if (miles > (Number(veh.odometer)||0)) await updateAsset(veh.id, { odometer: miles });
+    setFuelBusy(false);
+    setFuelModalId(null);
+    setTab("fuel");
   }
 
   function goVeh(id)       { setSelId(id);           setTab("schedule"); setView("vehicle");    }
@@ -4904,6 +4934,89 @@ export default function App() {
 
         </div>{/* shell */}
       </div>{/* app */}
+
+      {/* NFC tap on a vehicle: pick the service */}
+      {vehPickerId && (()=>{
+        const raw = vehicles.find(x => x.id === vehPickerId);
+        if (!raw) return null;
+        const v    = asVehicle(raw);
+        const odo  = v.odometer || 0;
+        const logs = (logsByAsset[raw.id]||[]).map(asSvcLog);
+        const rows = v.schedule.filter(svc => svc.miles).map(svc => {
+          const last = logs.filter(l=>l.serviceLabel===svc.label).sort((a,b)=>b.miles-a.miles)[0]||null;
+          return { svc, pct: calcPct(last?.miles??null, svc.miles, odo), left: calcLeft(last?.miles??null, svc.miles, odo) };
+        }).sort((a,b) => a.left - b.left);
+        const openLog = (label) => {
+          setLogForm({ serviceLabel:label, miles:odo.toString(), date:new Date().toISOString().split("T")[0], notes:"", cost:"", category:label?autoCategory(label):"", performedBy:"", location:"" });
+          setVehPickerId(null);
+          setShowLog(raw.id);
+        };
+        return (
+          <div className="overlay" onClick={()=>setVehPickerId(null)}>
+            <div className="modal" onClick={e=>e.stopPropagation()}>
+              <div className="modal-title">What did you do?</div>
+              <div style={{fontSize:".84rem",color:"#9ca3af",marginBottom:14}}>{v.make} {v.name} · {odo.toLocaleString()} mi</div>
+              <button className="btn btn-p" style={{width:"100%",padding:"14px 0",fontSize:"1rem",marginBottom:12}}
+                onClick={()=>openFuel(raw)}>⛽ Fuel Fill-Up</button>
+              <div style={{display:"flex",flexDirection:"column",gap:8,maxHeight:"50vh",overflowY:"auto"}}>
+                {rows.map(({svc,pct,left}) => (
+                  <button key={svc.id} className="btn btn-g"
+                    style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"12px 14px",textAlign:"left"}}
+                    onClick={()=>openLog(svc.label)}>
+                    <span>{svc.label}</span>
+                    <span style={{color:statusColor(pct),fontSize:".78rem",fontWeight:600}}>{left<=0 ? "Due" : `${left.toLocaleString()} mi`}</span>
+                  </button>
+                ))}
+                <button className="btn btn-g" style={{padding:"12px 14px",textAlign:"left",color:"#9ca3af"}}
+                  onClick={()=>openLog("")}>Something else…</button>
+              </div>
+              <div className="modal-btns">
+                <button className="btn btn-g" onClick={()=>setVehPickerId(null)}>Cancel</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Quick fuel fill-up */}
+      {fuelModalId && (()=>{
+        const raw = vehicles.find(x => x.id === fuelModalId);
+        if (!raw) return null;
+        const { g, p, t } = fuelNumbers(fuelForm);
+        const lastOdo = Number(raw.odometer)||0;
+        const big = {fontSize:"1.1rem",padding:"10px 12px"};
+        return (
+          <div className="overlay" onClick={()=>setFuelModalId(null)}>
+            <div className="modal" onClick={e=>e.stopPropagation()}>
+              <div className="modal-title">⛽ Fuel Fill-Up</div>
+              <div style={{fontSize:".84rem",color:"#9ca3af",marginBottom:14}}>{raw.make} {raw.name}{lastOdo?` · last ${lastOdo.toLocaleString()} mi`:""}</div>
+              <div className="field"><label>Odometer</label>
+                <input type="number" inputMode="numeric" style={big} placeholder={lastOdo?`more than ${lastOdo.toLocaleString()}`:"e.g. 57350"} value={fuelForm.miles} onChange={e=>setFuelForm({...fuelForm,miles:e.target.value})} autoFocus /></div>
+              <div className="field-row">
+                <div className="field"><label>Gallons</label>
+                  <input type="number" inputMode="decimal" step="0.001" style={big} placeholder="13.5" value={fuelForm.gallons} onChange={e=>setFuelForm({...fuelForm,gallons:e.target.value})} /></div>
+                <div className="field"><label>$ / Gal</label>
+                  <input type="number" inputMode="decimal" step="0.001" style={big} placeholder="3.09" value={fuelForm.pricePerGallon} onChange={e=>setFuelForm({...fuelForm,pricePerGallon:e.target.value})} /></div>
+              </div>
+              <div className="field-row">
+                <div className="field"><label>Total $ (optional)</label>
+                  <input type="number" inputMode="decimal" step="0.01" style={big} placeholder={t!==null&&!fuelForm.cost?t.toFixed(2):"41.72"} value={fuelForm.cost} onChange={e=>setFuelForm({...fuelForm,cost:e.target.value})} /></div>
+                <div className="field"><label>Date</label>
+                  <input type="date" value={fuelForm.date} onChange={e=>setFuelForm({...fuelForm,date:e.target.value})} /></div>
+              </div>
+              {(g||t) && (
+                <div style={{fontSize:".8rem",color:"#34d399",marginBottom:8}}>
+                  {g?`${g.toFixed(3)} gal`:""}{p?` × $${p.toFixed(3)}`:""}{t!==null?` = $${t.toFixed(2)}`:""}
+                </div>
+              )}
+              <div className="modal-btns">
+                <button className="btn btn-g" onClick={()=>setFuelModalId(null)}>Cancel</button>
+                <button className="btn btn-p" disabled={fuelBusy} onClick={saveFuel}>{fuelBusy?"Saving…":"Save Fill-Up"}</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Log Service Modal */}
       {showLog && (
