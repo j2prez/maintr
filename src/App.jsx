@@ -1722,26 +1722,40 @@ function HomeAssetScheduleRow({ sched, pct, col, due, onLog, onSave, onDelete })
 }
 
 // ── Home detail view ──────────────────────────────────────────────────────────
-function HomeDetail({ property, items, homeLogs, homeAssets, childSchedules, childLogs, initialTab="assets", onLogItem, onAddItem, onUpdateItem, onDeleteItem, onGoAsset, onAddAsset, onLogSchedule, onUpdateSchedule, onDeleteSchedule, onEditChildLog, onDeleteChildLog, onEditHomeLog, onDeleteHomeLog, onBack }) {
+function HomeDetail({ property, items, homeLogs, homeAssets, childSchedules, childLogs, initialTab="assets", jwt, uid, onReceiptsSaved, onLogItem, onAddItem, onUpdateItem, onDeleteItem, onGoAsset, onAddAsset, onLogSchedule, onUpdateSchedule, onDeleteSchedule, onEditChildLog, onDeleteChildLog, onEditHomeLog, onDeleteHomeLog, onBack }) {
   const [tab, setTab]           = useState(initialTab);
   const [showLogFor, setShowLogFor] = useState(null); // holds the whole task object now
   const [logForm, setLogForm]   = useState({ date:"", cost:"", notes:"" });
+  const [logPhotos, setLogPhotos] = useState([]); // receipt photos for the task being marked complete
+  const [logBusy,   setLogBusy]   = useState(false);
   const [addForm, setAddForm]   = useState({ label:"", category:"general", intervalDays:"90", notes:"" });
   const [showAdd, setShowAdd]   = useState(false);
   const [showRetiredHomeAssets, setShowRetiredHomeAssets] = useState(false);
 
-  function submitLog() {
+  function closeLog() {
+    setLogForm({ date:"", cost:"", notes:"" });
+    setLogPhotos([]);
+    setShowLogFor(null);
+  }
+  async function submitLog() {
     if (!logForm.date || !showLogFor) return;
+    setLogBusy(true);
+    let row = null, logType = "home", assetId = property.id;
     if (showLogFor._source === "schedule") {
-      onLogSchedule(showLogFor._assetId, showLogFor.id, showLogFor.label, logForm);
+      row = await onLogSchedule(showLogFor._assetId, showLogFor.id, showLogFor.label, logForm);
+      logType = "service"; assetId = showLogFor._assetId;
     } else {
       const entry = { id:`hl-${Date.now()}`, date:logForm.date, cost:logForm.cost?parseFloat(logForm.cost):null, notes:logForm.notes };
-      onLogItem(showLogFor.id, entry);
+      row = await onLogItem(showLogFor.id, entry);
       // also update lastDone on the item
       onUpdateItem(showLogFor.id, { lastDone: logForm.date });
     }
-    setLogForm({ date:"", cost:"", notes:"" });
-    setShowLogFor(null);
+    if (row?.id && logPhotos.length && jwt) {
+      const saved = await saveReceipts(logPhotos, { logType, logId: row.id, assetId, uid, jwt });
+      onReceiptsSaved && onReceiptsSaved(saved);
+    }
+    setLogBusy(false);
+    closeLog();
   }
 
   function submitAdd() {
@@ -1978,20 +1992,31 @@ function HomeDetail({ property, items, homeLogs, homeAssets, childSchedules, chi
 
       {/* LOG DONE MODAL */}
       {showLogFor && (
-        <div className="overlay" onClick={()=>setShowLogFor(null)}>
+        <div className="overlay" onClick={closeLog}>
           <div className="modal" onClick={e=>e.stopPropagation()}>
             <div className="modal-title">Mark Complete</div>
             <div style={{fontSize:".84rem",color:"#9ca3af",marginBottom:16}}>
               {showLogFor.label}{showLogFor._source==="schedule" && showLogFor._assetName ? ` — ${showLogFor._assetName}` : ""}
             </div>
+            {jwt && (
+              <PhotoFillButton kind="receipt" jwt={jwt} label="📷 Scan receipt"
+                onResult={({ values:v, images, photoDate:pd }) => {
+                  setLogForm(f => ({ ...f,
+                    date:  v.date || pd || f.date,
+                    cost:  v.total!=null ? String(v.total) : f.cost,
+                    notes: [v.vendor, v.notes].filter(Boolean).join(" · ") || f.notes,
+                  }));
+                  setLogPhotos(images);
+                }} />
+            )}
             <div className="field-row">
               <div className="field"><label>Date Completed</label><input type="date" value={logForm.date} onChange={e=>setLogForm({...logForm,date:e.target.value})} /></div>
               <div className="field"><label>Cost (optional)</label><input type="number" step="0.01" placeholder="0.00" value={logForm.cost} onChange={e=>setLogForm({...logForm,cost:e.target.value})} /></div>
             </div>
             <div className="field"><label>Notes (optional)</label><input placeholder="Brand, details, who did it…" value={logForm.notes} onChange={e=>setLogForm({...logForm,notes:e.target.value})} /></div>
             <div className="modal-btns">
-              <button className="btn btn-g" onClick={()=>setShowLogFor(null)}>Cancel</button>
-              <button className="btn btn-p" onClick={submitLog}>Save</button>
+              <button className="btn btn-g" onClick={closeLog}>Cancel</button>
+              <button className="btn btn-p" disabled={logBusy} onClick={submitLog}>{logBusy?"Saving…":(logPhotos.length?"Save + Receipt":"Save")}</button>
             </div>
           </div>
         </div>
@@ -4406,7 +4431,9 @@ export default function App() {
       setHomeLogs(prev => [...prev, r.data[0]]);
       await sbFetch("PATCH", `home_items?id=eq.${itemId}`, { last_done: entry.date||new Date().toISOString().split("T")[0] }, jwt);
       setHomeItems(prev => prev.map(i => i.id!==itemId ? i : {...i, last_done: entry.date}));
+      return r.data[0];
     }
+    return null;
   }
 
   // Recompute a Task's "last done" date from whatever log entries remain for it
@@ -5095,6 +5122,9 @@ export default function App() {
                 childSchedules={childSchedulesFlat}
                 childLogs={childLogsFlat}
                 initialTab="tasks"
+                jwt={jwt}
+                uid={uid}
+                onReceiptsSaved={saved => setReceipts(prev => [...prev, ...saved])}
                 onLogItem={(itemId, entry) => logHomeItem(itemId, selProp.id, entry)}
                 onAddItem={item => addHomeItem(selProp.id, item)}
                 onUpdateItem={(itemId, updates) => updateHomeItem(itemId, updates)}
