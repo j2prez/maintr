@@ -613,6 +613,16 @@ async function sbFetch(method, path, body, token) {
   catch { return { ok: res.ok, status: res.status, data: text }; }
 }
 
+// ── NFC tag helpers ─────────────────────────────────────────────────────────
+// A tag holds a link like https://maintr.vercel.app/?tag=furnace
+function normalizeTag(v) {
+  return (v||"").toString().trim().toLowerCase().replace(/\s+/g,"-").replace(/[^a-z0-9-]/g,"").replace(/-+/g,"-").replace(/^-|-$/g,"");
+}
+function tagLink(code) {
+  const base = (typeof window!=="undefined" && window.location?.origin) || "https://maintr.vercel.app";
+  return `${base}/?tag=${code}`;
+}
+
 async function sbQ(path, token) {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
     headers: { "apikey": SUPABASE_ANON, "Authorization": `Bearer ${token}` },
@@ -3056,10 +3066,11 @@ function AddHomeAssetForm({ onAdd }) {
 }
 
 // ── Home Asset Detail ─────────────────────────────────────────────────────────
-function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, onLog, onAddSchedule, onUpdateSchedule, onDeleteSchedule, onEditLog, onDeleteLog, onUpdateAsset, onRefreshPhotos, onRetire, onRestore, onBack }) {
+function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, quickLog, onQuickLogDone, onLog, onAddSchedule, onUpdateSchedule, onDeleteSchedule, onEditLog, onDeleteLog, onUpdateAsset, onRefreshPhotos, onRetire, onRestore, onBack }) {
   const [tab,      setTab]      = useState("schedule");
   const [showLog,  setShowLog]  = useState(null);
   const [logForm,  setLogForm]  = useState({ date: new Date().toISOString().split("T")[0], cost:"", performedBy:"", location:"", notes:"" });
+  const [picker,   setPicker]   = useState(false); // NFC tap: "what did you do?"
   const [showSched,setShowSched]= useState(false);
   const [schedForm,setSchedForm]= useState({ label:"", intervalDays:"90", anchorMonth:"", anchorDay:"" });
   const [editing,  setEditing]  = useState(false);
@@ -3096,6 +3107,13 @@ function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, onLog, o
     if (left <= 60) return `${left}d`;
     return `${Math.round(left/30)}mo`;
   }
+
+  // Opened from an NFC tag tap → ask which service was done
+  useEffect(() => {
+    if (!quickLog) return;
+    if (schedules.length) setPicker(true); else setShowLog("General Service");
+    onQuickLogDone && onQuickLogDone();
+  }, [quickLog]);
 
   function submitLog() {
     if (!logForm.date) return;
@@ -3149,6 +3167,7 @@ function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, onLog, o
           </div>
         </div>
         <div style={{display:"flex",flexDirection:"column",gap:6,alignItems:"flex-end"}}>
+          <button className="btn btn-g btn-sm" onClick={()=>setEditing(true)}>✏️ Edit</button>
           {(asset.status||"active")==="active"
             ? <RetireModal type="home_asset" asset={asset} onRetire={(sd,sp)=>onRetire&&onRetire(sd,sp)} />
             : <button className="btn btn-g btn-sm" onClick={()=>onRestore&&onRestore()}>↩ Restore</button>
@@ -3251,15 +3270,16 @@ function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, onLog, o
               <div style={{color:"#4b5563",fontSize:".84rem"}}>No info recorded. Click ✏️ Edit to add details.</div>
             )}
           </div>
-          {editing && (
-            <EditAssetModal
-              asset={asset}
-              type="home_asset"
-              onSave={updates=>onUpdateAsset(asset.id, updates)}
-              onClose={()=>setEditing(false)}
-            />
-          )}
         </>
+      )}
+
+      {editing && (
+        <EditAssetModal
+          asset={asset}
+          type="home_asset"
+          onSave={updates=>onUpdateAsset(asset.id, updates)}
+          onClose={()=>setEditing(false)}
+        />
       )}
 
       {/* GALLERY */}
@@ -3272,6 +3292,34 @@ function HomeAssetDetail({ asset, schedules, logs, allPhotos, jwt, uid, onLog, o
           uid={uid||""}
           onPrimaryChange={onRefreshPhotos||(() => {})}
         />
+      )}
+
+      {/* NFC TAP PICKER */}
+      {picker && (
+        <div className="overlay" onClick={()=>setPicker(false)}>
+          <div className="modal" onClick={e=>e.stopPropagation()}>
+            <div className="modal-title">What did you do?</div>
+            <div style={{fontSize:".84rem",color:"#9ca3af",marginBottom:14}}>{asset.name}</div>
+            <div style={{display:"flex",flexDirection:"column",gap:8}}>
+              {[...schedules].sort((a,b)=>(schedLeft(a)??99999)-(schedLeft(b)??99999)).map(sched=>{
+                const col = statusColor(schedPct(sched));
+                return (
+                  <button key={sched.id} className="btn btn-g"
+                    style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"12px 14px",textAlign:"left"}}
+                    onClick={()=>{ setPicker(false); setShowLog(sched.label); }}>
+                    <span>{sched.label}</span>
+                    <span style={{color:col,fontSize:".78rem",fontWeight:600}}>{schedDue(sched)}</span>
+                  </button>
+                );
+              })}
+              <button className="btn btn-g" style={{padding:"12px 14px",textAlign:"left",color:"#9ca3af"}}
+                onClick={()=>{ setPicker(false); setShowLog("General Service"); }}>Something else…</button>
+            </div>
+            <div className="modal-btns">
+              <button className="btn btn-g" onClick={()=>setPicker(false)}>Cancel</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* LOG MODAL */}
@@ -3327,10 +3375,14 @@ function EditAssetModal({ asset, type, onSave, onClose }) {
     modelNumber:    asset.model_number || "",
     serialNumber:   asset.serial_number || "",
     warrantyExpires:asset.warranty_expires || "",
+    // NFC tag
+    tagCode:        asset.tag_code || "",
   });
+  const [copied, setCopied] = useState(false);
+  const tagNorm = normalizeTag(form.tagCode);
 
   function save() {
-    const updates = {};
+    const updates = { tag_code: tagNorm || null };
     if (isVehicle) {
       updates.name           = form.name;
       updates.make           = form.make || null;
@@ -3376,6 +3428,21 @@ function EditAssetModal({ asset, type, onSave, onClose }) {
             <label>Make / Brand</label>
             <input value={form.make} onChange={e=>setForm({...form,make:e.target.value})} placeholder={isVehicle?"e.g. BMW":isBike?"e.g. Cervelo":"e.g. Carrier"} />
           </div>
+        </div>
+
+        {/* NFC tag */}
+        <div className="field">
+          <label>NFC Tag Code (optional)</label>
+          <input value={form.tagCode} onChange={e=>setForm({...form,tagCode:e.target.value})} placeholder={isVehicle?"e.g. gladiator":"e.g. furnace"} />
+          {tagNorm && (
+            <div style={{display:"flex",gap:8,alignItems:"center",marginTop:6,flexWrap:"wrap"}}>
+              <span style={{fontSize:".72rem",color:"#9ca3af",wordBreak:"break-all"}}>Write this link to the tag: <span style={{color:"#f97316"}}>{tagLink(tagNorm)}</span></span>
+              <button type="button" className="btn btn-g btn-sm" style={{fontSize:".66rem",padding:"2px 8px"}}
+                onClick={()=>{ try { navigator.clipboard.writeText(tagLink(tagNorm)); setCopied(true); setTimeout(()=>setCopied(false),1500); } catch {} }}>
+                {copied ? "Copied" : "Copy link"}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Vehicle fields */}
@@ -3530,6 +3597,14 @@ export default function App() {
   const [stravaEbike, setStravaEbike] = useState([]);
   const [stravaLoading, setStravaLoading] = useState(false);
 
+  // NFC tag deep link: https://maintr.vercel.app/?tag=furnace
+  const [pendingTag, setPendingTag] = useState(() => {
+    try { return normalizeTag(new URLSearchParams(window.location.search).get("tag")) || null; } catch { return null; }
+  });
+  const [dataLoaded,    setDataLoaded]    = useState(false);
+  const [tapLogAssetId, setTapLogAssetId] = useState(null);
+  const [tagNotice,     setTagNotice]     = useState(null);
+
   // Add vehicle form
   const [addForm,  setAddForm]  = useState({ name:"", make:"Jeep Gladiator", year:"", odometer:"", vin:"", purchasePrice:"", purchaseDate:"" });
   // Log service form
@@ -3674,6 +3749,7 @@ export default function App() {
         setAllPhotos(photosRes);
       }
       setPhotos(pm);
+      if (Array.isArray(assetsRes)) setDataLoaded(true);
     } catch(e) {
       console.error("loadAll error", e);
     }
@@ -3689,6 +3765,31 @@ export default function App() {
     });
     loadStrava();
   }, [jwt]);
+
+  // Handle an NFC tag tap once data is loaded (waits through sign-in if needed)
+  useEffect(() => {
+    if (!pendingTag || !dataLoaded) return;
+    const tag = pendingTag;
+    setPendingTag(null);
+    try { window.history.replaceState(null, "", window.location.pathname); } catch {}
+    const matches = assets.filter(a => normalizeTag(a.tag_code) === tag);
+    const hit = matches.find(a => (a.status||"active")==="active") || matches[0];
+    if (!hit) { setTagNotice(tag); return; }
+    setTagNotice(null);
+    if (hit.type === "home_asset") {
+      setHomePropId(hit.parent_id || null);
+      goHomeAsset(hit.id);
+      setTapLogAssetId(hit.id);
+    } else if (hit.type === "vehicle") {
+      goVeh(hit.id);
+      setLogForm({ serviceLabel:"", miles:(hit.odometer||0).toString(), date:new Date().toISOString().split("T")[0], notes:"", cost:"", category:"", performedBy:"", location:"" });
+      setShowLog(hit.id);
+    } else if (hit.type === "bike") {
+      goBike(hit.id);
+    } else if (hit.type === "property") {
+      goHome(hit.id);
+    }
+  }, [pendingTag, dataLoaded, assets]);
 
   // ── Auth functions ──────────────────────────────────────────────────────────
   async function handleAuth() {
@@ -3759,6 +3860,7 @@ export default function App() {
     setAssets([]); setSvcLogs([]); setFuelLogs([]); setBikeLogs([]);
     setBikeComps([]); setHomeItems([]); setHomeLogs([]); setPhotos({});
     setCats([]); setRideAssignments([]); setSchedules([]);
+    setDataLoaded(false);
   }
 
   // ── Auth screen ─────────────────────────────────────────────────────────────
@@ -3898,7 +4000,14 @@ export default function App() {
   }
 
   async function updateAsset(id, updates) {
-    await sbFetch("PATCH", `assets?id=eq.${id}`, updates, jwt);
+    const r = await sbFetch("PATCH", `assets?id=eq.${id}`, updates, jwt);
+    if (!r.ok) {
+      const dupTag = r.status===409 || /duplicate|unique/i.test(JSON.stringify(r.data||""));
+      alert(dupTag && updates.tag_code
+        ? `The tag code "${updates.tag_code}" is already used by another item. Pick a different code.`
+        : "Couldn't save those changes. Please try again.");
+      return;
+    }
     setAssets(prev => prev.map(a => a.id!==id ? a : {...a,...updates}));
   }
 
@@ -4265,7 +4374,7 @@ export default function App() {
       make: a.make, model: a.model, model_number: a.model_number,
       serial_number: a.serial_number, purchase_date: a.purchase_date,
       warranty_expires: a.warranty_expires, status: a.status||"active",
-      notes: a.notes,
+      notes: a.notes, tag_code: a.tag_code,
     };
   }
 
@@ -4317,6 +4426,15 @@ export default function App() {
         </div>
 
         <div className="shell">
+
+          {tagNotice && (
+            <div style={{background:"#3a1f0a",border:"1px solid #f9731655",borderRadius:10,padding:"12px 14px",marginBottom:16,display:"flex",justifyContent:"space-between",gap:12,alignItems:"center"}}>
+              <div style={{fontSize:".84rem"}}>
+                No item uses the tag code <b style={{color:"#f97316"}}>{tagNotice}</b> yet. Open the item, tap ✏️ Edit, and enter <b>{tagNotice}</b> as its NFC Tag Code.
+              </div>
+              <button className="btn btn-g btn-sm" onClick={()=>setTagNotice(null)}>✕</button>
+            </div>
+          )}
 
           {/* ── DASHBOARD ── */}
           {view==="dashboard" && (
@@ -4731,6 +4849,8 @@ export default function App() {
                 allPhotos={allPhotos}
                 jwt={jwt}
                 uid={uid}
+                quickLog={tapLogAssetId===selHomeAssetId}
+                onQuickLogDone={() => setTapLogAssetId(null)}
                 onLog={(assetId, entry) => logHomeAssetService(assetId, entry)}
                 onAddSchedule={addHomeAssetSchedule}
                 onUpdateSchedule={(id, updates) => updateSchedule(id, updates)}
